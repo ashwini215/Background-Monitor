@@ -5,23 +5,33 @@ package com.local.taskwatch;
  * Copyright (C) 2026 Ashwini215
  */
 import android.app.Activity;
+import android.app.AppOpsManager;
+import android.app.usage.UsageEvents;
+import android.app.usage.UsageStatsManager;
+import android.content.Intent;
 import android.content.res.ColorStateList;
 import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageManager;
+import android.content.pm.ResolveInfo;
+import android.content.pm.ShortcutInfo;
+import android.content.pm.ShortcutManager;
 import android.graphics.Typeface;
 import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
+import android.graphics.drawable.Icon;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.Process;
+import android.provider.Settings;
 import android.view.Gravity;
 import android.view.View;
 import android.view.Window;
 import android.view.WindowInsets;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
+import android.widget.PopupMenu;
 import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
@@ -33,9 +43,14 @@ import com.google.android.material.button.MaterialButtonToggleGroup;
 import com.google.android.material.checkbox.MaterialCheckBox;
 import com.google.android.material.color.MaterialColors;
 import com.google.android.material.color.DynamicColors;
+import com.google.android.material.dialog.MaterialAlertDialogBuilder;
 import com.google.android.material.radiobutton.MaterialRadioButton;
 import com.google.android.material.textfield.TextInputEditText;
 import com.google.android.material.textfield.TextInputLayout;
+
+import org.json.JSONArray;
+import org.json.JSONException;
+import org.json.JSONObject;
 
 import java.io.BufferedReader;
 import java.io.IOException;
@@ -59,13 +74,21 @@ import java.util.regex.Pattern;
 public final class MainActivity extends Activity {
     private static final String PREFS_NAME = "background_monitor_settings";
     private static final String PREF_THEME = "theme_mode";
+    private static final String PREF_SORT = "sort_mode";
+    private static final String PREF_HISTORY = "action_history";
     private static final String STATE_SETTINGS = "showing_settings";
+    private static final String STATE_HISTORY = "showing_history";
     private static final String STATE_ROOT_CONNECTED = "root_connected";
     private static final String STATE_SELECTED_PACKAGES = "selected_packages";
     private static final String STATE_APP_FILTER = "app_filter";
+    private static final String ACTION_STOP_LAST_APP = "com.local.taskwatch.action.STOP_LAST_APP";
     private static final int FILTER_ALL = 0;
     private static final int FILTER_USER = 1;
     private static final int FILTER_SYSTEM = 2;
+    private static final int SORT_NAME = 0;
+    private static final int SORT_MOST_PROCESSES = 1;
+    private static final int SORT_FEWEST_PROCESSES = 2;
+    private static final int MAX_HISTORY_ENTRIES = 100;
     private int BG = 0xFFF4F6FA;
     private int PANEL = 0xFFFFFFFF;
     private int INK = 0xFF162337;
@@ -93,12 +116,16 @@ public final class MainActivity extends Activity {
     private MaterialButton rootButton;
     private MaterialButton forceStopButton;
     private MaterialButton selectAllButton;
+    private MaterialButton sortButton;
+    private MaterialButton usageAccessButton;
     private MaterialButtonToggleGroup appFilterGroup;
     private TextInputEditText searchInput;
     private View emptyStateRow;
     private String emptyStateMessage;
     private boolean showingSettings;
+    private boolean showingHistory;
     private int appFilter = FILTER_ALL;
+    private int sortMode = SORT_NAME;
 
     private List<ApplicationInfo> installedApps = new ArrayList<>();
     private List<RunningApp> runningApps = new ArrayList<>();
@@ -111,7 +138,7 @@ public final class MainActivity extends Activity {
     private final Runnable pollRunnable = new Runnable() {
         @Override
         public void run() {
-            if (resumed && !showingSettings && rootConnected && !rootBusy && !forceStopBusy) {
+            if (resumed && !showingSettings && !showingHistory && rootConnected && !rootBusy && !forceStopBusy) {
                 readProcesses();
             }
             if (resumed) {
@@ -135,21 +162,35 @@ public final class MainActivity extends Activity {
         }
         if (savedInstanceState != null) {
             showingSettings = savedInstanceState.getBoolean(STATE_SETTINGS, false);
+            showingHistory = savedInstanceState.getBoolean(STATE_HISTORY, false);
             rootConnected = savedInstanceState.getBoolean(STATE_ROOT_CONNECTED, false);
             appFilter = savedInstanceState.getInt(STATE_APP_FILTER, FILTER_ALL);
             ArrayList<String> restoredSelection = savedInstanceState.getStringArrayList(STATE_SELECTED_PACKAGES);
             if (restoredSelection != null) selectedPackages.addAll(restoredSelection);
         }
+        sortMode = getSharedPreferences(PREFS_NAME, MODE_PRIVATE).getInt(PREF_SORT, SORT_NAME);
+        boolean stopLastFromShortcut = ACTION_STOP_LAST_APP.equals(getIntent().getAction());
+        if (stopLastFromShortcut) {
+            showingSettings = false;
+            showingHistory = false;
+        }
         configureSystemBars();
         loadInstalledApps();
-        if (showingSettings) buildSettingsInterface();
-        else buildInterface();
-        renderState();
+        if (showingHistory) {
+            buildHistoryInterface();
+        } else if (showingSettings) {
+            buildSettingsInterface();
+        } else {
+            buildInterface();
+            renderState();
+        }
+        if (stopLastFromShortcut) stopLastUsedApp(true);
     }
 
     @Override
     protected void onSaveInstanceState(Bundle outState) {
         outState.putBoolean(STATE_SETTINGS, showingSettings);
+        outState.putBoolean(STATE_HISTORY, showingHistory);
         outState.putBoolean(STATE_ROOT_CONNECTED, rootConnected);
         outState.putInt(STATE_APP_FILTER, appFilter);
         outState.putStringArrayList(STATE_SELECTED_PACKAGES, new ArrayList<>(selectedPackages));
@@ -158,7 +199,7 @@ public final class MainActivity extends Activity {
 
     @Override
     public void onBackPressed() {
-        if (showingSettings) {
+        if (showingSettings || showingHistory) {
             showMainScreen();
         } else {
             super.onBackPressed();
@@ -169,11 +210,24 @@ public final class MainActivity extends Activity {
     protected void onResume() {
         super.onResume();
         resumed = true;
-        if (rootConnected && !showingSettings) {
+        if (rootConnected && !showingSettings && !showingHistory) {
             readProcesses();
         }
+        if (showingSettings && usageAccessButton != null) {
+            usageAccessButton.setText(hasUsageStatsAccess() ? "Usage access is enabled" : "Grant Usage access");
+        }
         mainHandler.removeCallbacks(pollRunnable);
-        if (!showingSettings) mainHandler.postDelayed(pollRunnable, REFRESH_INTERVAL_MS);
+        if (!showingSettings && !showingHistory) mainHandler.postDelayed(pollRunnable, REFRESH_INTERVAL_MS);
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        if (ACTION_STOP_LAST_APP.equals(intent.getAction())) {
+            showMainScreen();
+            stopLastUsedApp(true);
+        }
     }
 
     @Override
@@ -235,8 +289,12 @@ public final class MainActivity extends Activity {
         LinearLayout header = new LinearLayout(this);
         header.setGravity(Gravity.CENTER_VERTICAL);
         header.setOrientation(LinearLayout.HORIZONTAL);
-        TextView pageTitle = makeText("Background Monitor", 21, INK, true);
+        TextView pageTitle = makeText("Background Monitor", 19, INK, true);
         header.addView(pageTitle, new LinearLayout.LayoutParams(0, -2, 1f));
+        MaterialButton stopLastButton = smallButton("Stop last");
+        stopLastButton.setContentDescription("Force stop the last app you used");
+        stopLastButton.setOnClickListener(v -> stopLastUsedApp(false));
+        header.addView(stopLastButton, marginParams(-2, dp(40), 2, 0, 4, 0));
         MaterialButton settingsButton = smallButton("Settings");
         settingsButton.setContentDescription("Open settings and app details");
         settingsButton.setOnClickListener(v -> showSettingsScreen());
@@ -321,6 +379,10 @@ public final class MainActivity extends Activity {
         sectionHeader.setGravity(Gravity.CENTER_VERTICAL);
         sectionTitle = makeText("Running apps", 17, INK, true);
         sectionHeader.addView(sectionTitle, new LinearLayout.LayoutParams(0, -2, 1f));
+        sortButton = smallButton(sortButtonLabel());
+        sortButton.setContentDescription("Change running app sort order");
+        sortButton.setOnClickListener(this::showSortMenu);
+        sectionHeader.addView(sortButton);
         selectAllButton = smallButton("Select visible");
         selectAllButton.setOnClickListener(v -> toggleSelectAll());
         sectionHeader.addView(selectAllButton);
@@ -394,6 +456,8 @@ public final class MainActivity extends Activity {
         rootButton = null;
         forceStopButton = null;
         selectAllButton = null;
+        sortButton = null;
+        usageAccessButton = null;
         appFilterGroup = null;
         searchInput = null;
         appRowViews.clear();
@@ -404,6 +468,7 @@ public final class MainActivity extends Activity {
 
     private void showSettingsScreen() {
         showingSettings = true;
+        showingHistory = false;
         mainHandler.removeCallbacks(pollRunnable);
         clearScreenReferences();
         buildSettingsInterface();
@@ -411,6 +476,7 @@ public final class MainActivity extends Activity {
 
     private void showMainScreen() {
         showingSettings = false;
+        showingHistory = false;
         clearScreenReferences();
         buildInterface();
         renderState();
@@ -450,6 +516,26 @@ public final class MainActivity extends Activity {
         addThemeOption(appearance, currentTheme, "dynamic", "Dynamic colors", "Use colors from your wallpaper (Android 12 or newer).", Build.VERSION.SDK_INT >= 31);
         content.addView(appearance, marginParams(-1, -2, 0, 0, 0, 14));
 
+        content.addView(makeText("Quick actions & history", 18, INK, true), marginParams(-1, -2, 2, 0, 0, 7));
+        LinearLayout quickActions = panel(14);
+        quickActions.setOrientation(LinearLayout.VERTICAL);
+        TextView usageDescription = makeText(
+                "Stop last app uses Android Usage access to find the app you used before opening Background Monitor. "
+                        + "The access is only read to identify that app; force stop still uses root.",
+                13, MUTED, false);
+        usageDescription.setLineSpacing(dp(2), 1f);
+        quickActions.addView(usageDescription, marginParams(-1, -2, 0, 0, 0, 7));
+        usageAccessButton = smallButton(hasUsageStatsAccess() ? "Usage access is enabled" : "Grant Usage access");
+        usageAccessButton.setOnClickListener(v -> openUsageAccessSettings());
+        quickActions.addView(usageAccessButton, marginParams(-1, dp(44), 0, 0, 0, 6));
+        MaterialButton shortcutButton = smallButton("Add Stop last app home shortcut");
+        shortcutButton.setOnClickListener(v -> addStopLastAppShortcut());
+        quickActions.addView(shortcutButton, marginParams(-1, dp(44), 0, 0, 0, 6));
+        MaterialButton historyButton = smallButton("View local action history");
+        historyButton.setOnClickListener(v -> showHistoryScreen());
+        quickActions.addView(historyButton, marginParams(-1, dp(44), 0, 0, 0, 0));
+        content.addView(quickActions, marginParams(-1, -2, 0, 0, 0, 14));
+
         content.addView(makeText("App details", 18, INK, true), marginParams(-1, -2, 2, 0, 0, 7));
         LinearLayout about = panel(16);
         about.setOrientation(LinearLayout.VERTICAL);
@@ -478,8 +564,8 @@ public final class MainActivity extends Activity {
         LinearLayout requirements = panel(16);
         TextView requirementText = makeText(
                 "Requires Android 8.0 or newer and root access through Magisk, KernelSU, or a compatible su manager. "
-                        + "Approve the root request when prompted. Background Monitor has no internet permission "
-                        + "and checks processes only while it is open.",
+                        + "Approve the root request when prompted. Usage access is optional and is only needed by Stop last app. "
+                        + "Background Monitor has no internet permission and checks processes only while it is open.",
                 13, MUTED, false);
         requirementText.setLineSpacing(dp(3), 1f);
         requirements.addView(requirementText);
@@ -492,6 +578,112 @@ public final class MainActivity extends Activity {
         settingsScroll.addView(content, new ScrollView.LayoutParams(-1, -2));
         root.addView(settingsScroll, new LinearLayout.LayoutParams(-1, 0, 1f));
         setContentView(root);
+    }
+
+    private void showHistoryScreen() {
+        showingSettings = false;
+        showingHistory = true;
+        mainHandler.removeCallbacks(pollRunnable);
+        clearScreenReferences();
+        buildHistoryInterface();
+    }
+
+    private void buildHistoryInterface() {
+        LinearLayout root = pageRoot();
+        LinearLayout header = new LinearLayout(this);
+        header.setGravity(Gravity.CENTER_VERTICAL);
+        header.setOrientation(LinearLayout.HORIZONTAL);
+        MaterialButton backButton = smallButton("Back");
+        backButton.setContentDescription("Return to running apps");
+        backButton.setOnClickListener(v -> showMainScreen());
+        header.addView(backButton);
+        TextView title = makeText("Local action history", 20, INK, true);
+        title.setPadding(dp(12), 0, 0, 0);
+        header.addView(title);
+        root.addView(header, marginParams(-1, -2, 0, 0, 0, 10));
+
+        ScrollView historyScroll = new ScrollView(this);
+        historyScroll.setFillViewport(true);
+        LinearLayout entries = new LinearLayout(this);
+        entries.setOrientation(LinearLayout.VERTICAL);
+        JSONArray history = loadHistory();
+        if (history.length() == 0) {
+            LinearLayout empty = panel(18);
+            TextView message = makeText("Force-stop actions will appear here. This history stays on this device.",
+                    14, MUTED, false);
+            message.setGravity(Gravity.CENTER);
+            message.setMinHeight(dp(88));
+            empty.addView(message);
+            entries.addView(empty, marginParams(-1, -2, 0, 0, 0, 8));
+        } else {
+            for (int i = 0; i < history.length(); i++) {
+                JSONObject entry = history.optJSONObject(i);
+                if (entry == null) continue;
+                LinearLayout card = panel(14);
+                card.setOrientation(LinearLayout.VERTICAL);
+                String label = entry.optString("label", "Unknown app");
+                String packageName = entry.optString("package", "");
+                String result = entry.optString("result", "Unknown result");
+                long timestamp = entry.optLong("time", 0L);
+                TextView appName = makeText(label, 15, INK, true);
+                card.addView(appName);
+                String timeText = timestamp > 0
+                        ? android.text.format.DateFormat.getMediumDateFormat(this).format(new java.util.Date(timestamp))
+                                + " · " + android.text.format.DateFormat.getTimeFormat(this).format(new java.util.Date(timestamp))
+                        : "Unknown time";
+                TextView detail = makeText(timeText + " · " + result, 12,
+                        "Stopped".equals(result) ? ACCENT : RED, true);
+                card.addView(detail, marginParams(-1, -2, 0, 4, 0, 0));
+                if (!packageName.isEmpty()) {
+                    TextView packageText = makeText(packageName, 12, MUTED, false);
+                    packageText.setTextIsSelectable(true);
+                    card.addView(packageText, marginParams(-1, -2, 0, 3, 0, 0));
+                }
+                String error = entry.optString("detail", "");
+                if (!error.isEmpty()) {
+                    TextView errorText = makeText(error, 12, MUTED, false);
+                    card.addView(errorText, marginParams(-1, -2, 0, 4, 0, 0));
+                }
+                entries.addView(card, marginParams(-1, -2, 0, 0, 0, 8));
+            }
+        }
+        historyScroll.addView(entries, new ScrollView.LayoutParams(-1, -2));
+        root.addView(historyScroll, new LinearLayout.LayoutParams(-1, 0, 1f));
+        setContentView(root);
+    }
+
+    private JSONArray loadHistory() {
+        String saved = getSharedPreferences(PREFS_NAME, MODE_PRIVATE).getString(PREF_HISTORY, "[]");
+        try {
+            return new JSONArray(saved);
+        } catch (JSONException exception) {
+            return new JSONArray();
+        }
+    }
+
+    private void recordHistory(List<RunningApp> apps, Set<String> successfulPackages, String error) {
+        JSONArray previous = loadHistory();
+        JSONArray updated = new JSONArray();
+        long now = System.currentTimeMillis();
+        for (RunningApp app : apps) {
+            try {
+                JSONObject entry = new JSONObject();
+                entry.put("time", now);
+                entry.put("label", app.label);
+                entry.put("package", app.packageName);
+                boolean success = successfulPackages.contains(app.packageName);
+                entry.put("result", success ? "Stopped" : "Failed");
+                if (!success && !error.isEmpty()) entry.put("detail", error);
+                updated.put(entry);
+            } catch (JSONException ignored) {
+                // Skip an entry that cannot be serialized.
+            }
+        }
+        for (int i = 0; i < previous.length() && updated.length() < MAX_HISTORY_ENTRIES; i++) {
+            JSONObject entry = previous.optJSONObject(i);
+            if (entry != null) updated.put(entry);
+        }
+        getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit().putString(PREF_HISTORY, updated.toString()).apply();
     }
 
     private void addThemeOption(LinearLayout parent, String currentTheme, String key,
@@ -541,6 +733,136 @@ public final class MainActivity extends Activity {
         } catch (PackageManager.NameNotFoundException exception) {
             return "Unknown";
         }
+    }
+
+    private boolean hasUsageStatsAccess() {
+        AppOpsManager appOps = getSystemService(AppOpsManager.class);
+        if (appOps == null) return false;
+        int mode = appOps.checkOpNoThrow(AppOpsManager.OPSTR_GET_USAGE_STATS,
+                Process.myUid(), getPackageName());
+        return mode == AppOpsManager.MODE_ALLOWED;
+    }
+
+    private void openUsageAccessSettings() {
+        try {
+            startActivity(new Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS));
+        } catch (RuntimeException exception) {
+            Toast.makeText(this, "Open Settings > Special app access > Usage access to enable it.",
+                    Toast.LENGTH_LONG).show();
+        }
+    }
+
+    private void addStopLastAppShortcut() {
+        ShortcutManager shortcutManager = getSystemService(ShortcutManager.class);
+        if (shortcutManager == null || !shortcutManager.isRequestPinShortcutSupported()) {
+            Toast.makeText(this, "This launcher does not support pinned shortcuts.", Toast.LENGTH_LONG).show();
+            return;
+        }
+        Intent action = new Intent(this, MainActivity.class);
+        action.setAction(ACTION_STOP_LAST_APP);
+        action.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP
+                | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+        ShortcutInfo shortcut = new ShortcutInfo.Builder(this, "stop_last_app")
+                .setShortLabel("Stop last app")
+                .setLongLabel("Force stop the last app you used")
+                .setIcon(Icon.createWithResource(this, R.drawable.ic_launcher))
+                .setIntent(action)
+                .build();
+        if (shortcutManager.requestPinShortcut(shortcut, null)) {
+            Toast.makeText(this, "Approve the launcher prompt to add the shortcut.", Toast.LENGTH_LONG).show();
+        } else {
+            Toast.makeText(this, "The launcher could not add the shortcut.", Toast.LENGTH_LONG).show();
+        }
+    }
+
+    private void stopLastUsedApp(boolean fromLauncherShortcut) {
+        if (!hasUsageStatsAccess()) {
+            Toast.makeText(this, "Enable Usage access, then tap Stop last app again.", Toast.LENGTH_LONG).show();
+            openUsageAccessSettings();
+            return;
+        }
+        rootWorker.execute(() -> {
+            RunningApp lastUsed = null;
+            String lookupError = "";
+            try {
+                lastUsed = findLastUsedApp();
+            } catch (RuntimeException exception) {
+                lookupError = exception.getMessage() == null
+                        ? "Could not read recent app usage." : exception.getMessage();
+            }
+            RunningApp found = lastUsed;
+            String error = lookupError;
+            mainHandler.post(() -> {
+                if (!error.isEmpty()) {
+                    Toast.makeText(this, error, Toast.LENGTH_LONG).show();
+                } else if (found == null) {
+                    Toast.makeText(this, "No previous app was found in recent usage history.", Toast.LENGTH_LONG).show();
+                } else {
+                    new MaterialAlertDialogBuilder(this)
+                            .setTitle((fromLauncherShortcut ? "Last app: " : "Force stop ") + found.label)
+                            .setMessage(found.packageName + "\n\nAndroid will stop this app for the current user.")
+                            .setNegativeButton("Cancel", null)
+                            .setPositiveButton("Force stop", (dialog, which) ->
+                                    forceStop(Collections.singletonList(found)))
+                            .show();
+                }
+            });
+        });
+    }
+
+    private RunningApp findLastUsedApp() {
+        UsageStatsManager usageStats = getSystemService(UsageStatsManager.class);
+        if (usageStats == null) return null;
+        long end = System.currentTimeMillis();
+        long begin = end - TimeUnit.DAYS.toMillis(1);
+        UsageEvents events = usageStats.queryEvents(begin, end);
+        if (events == null) return null;
+
+        Set<String> homePackages = homePackages();
+        Intent usageSettingsIntent = new Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS);
+        ResolveInfo usageSettings = getPackageManager().resolveActivity(usageSettingsIntent,
+                PackageManager.MATCH_DEFAULT_ONLY);
+        String usageSettingsPackage = usageSettings != null && usageSettings.activityInfo != null
+                ? usageSettings.activityInfo.packageName : "";
+        String lastPackage = null;
+        long latestEvent = 0L;
+        UsageEvents.Event event = new UsageEvents.Event();
+        while (events.hasNextEvent()) {
+            events.getNextEvent(event);
+            int type = event.getEventType();
+            if (type != UsageEvents.Event.MOVE_TO_FOREGROUND
+                    && type != UsageEvents.Event.ACTIVITY_RESUMED) continue;
+            String packageName = event.getPackageName();
+            if (packageName == null || packageName.equals(getPackageName())
+                    || packageName.equals(usageSettingsPackage) || homePackages.contains(packageName)
+                    || "com.android.systemui".equals(packageName)) continue;
+            long timestamp = event.getTimeStamp();
+            if (timestamp >= latestEvent) {
+                latestEvent = timestamp;
+                lastPackage = packageName;
+            }
+        }
+        if (lastPackage == null) return null;
+        ApplicationInfo info = applicationForPackage(lastPackage);
+        if (info == null) return null;
+        String label;
+        try {
+            label = getPackageManager().getApplicationLabel(info).toString();
+        } catch (RuntimeException exception) {
+            label = lastPackage;
+        }
+        return new RunningApp(lastPackage, label, info);
+    }
+
+    private Set<String> homePackages() {
+        Set<String> packages = new HashSet<>();
+        Intent homeIntent = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME);
+        List<ResolveInfo> launchers = getPackageManager().queryIntentActivities(homeIntent,
+                PackageManager.MATCH_DEFAULT_ONLY);
+        for (ResolveInfo launcher : launchers) {
+            if (launcher.activityInfo != null) packages.add(launcher.activityInfo.packageName);
+        }
+        return packages;
     }
 
     private void renderState() {
@@ -658,7 +980,38 @@ public final class MainActivity extends Activity {
                 filtered.add(app);
             }
         }
+        Collections.sort(filtered, (a, b) -> {
+            int processOrder = Integer.compare(a.processes.size(), b.processes.size());
+            if (sortMode == SORT_MOST_PROCESSES && processOrder != 0) return -processOrder;
+            if (sortMode == SORT_FEWEST_PROCESSES && processOrder != 0) return processOrder;
+            int labelOrder = a.label.compareToIgnoreCase(b.label);
+            return labelOrder != 0 ? labelOrder : a.packageName.compareToIgnoreCase(b.packageName);
+        });
         return filtered;
+    }
+
+    private String sortButtonLabel() {
+        if (sortMode == SORT_MOST_PROCESSES) return "Sort: Most";
+        if (sortMode == SORT_FEWEST_PROCESSES) return "Sort: Fewest";
+        return "Sort: A–Z";
+    }
+
+    private void showSortMenu(View anchor) {
+        PopupMenu menu = new PopupMenu(this, anchor);
+        menu.getMenu().add(0, SORT_NAME, 0, "App name (A–Z)").setCheckable(true).setChecked(sortMode == SORT_NAME);
+        menu.getMenu().add(0, SORT_MOST_PROCESSES, 1, "Most processes").setCheckable(true)
+                .setChecked(sortMode == SORT_MOST_PROCESSES);
+        menu.getMenu().add(0, SORT_FEWEST_PROCESSES, 2, "Fewest processes").setCheckable(true)
+                .setChecked(sortMode == SORT_FEWEST_PROCESSES);
+        menu.setOnMenuItemClickListener(item -> {
+            sortMode = item.getItemId();
+            getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit().putInt(PREF_SORT, sortMode).apply();
+            sortButton.setText(sortButtonLabel());
+            renderRows();
+            renderSelectionControls();
+            return true;
+        });
+        menu.show();
     }
 
     private View makeAppRow(RunningApp app) {
@@ -1004,6 +1357,7 @@ public final class MainActivity extends Activity {
             mainHandler.post(() -> {
                 forceStopBusy = false;
                 selectedPackages.removeAll(stoppedPackages);
+                recordHistory(chosen, stoppedPackages, operationError);
                 if (!operationError.isEmpty()) {
                     Toast.makeText(this, operationError, Toast.LENGTH_LONG).show();
                 } else {
@@ -1011,7 +1365,7 @@ public final class MainActivity extends Activity {
                 }
                 renderState();
                 mainHandler.postDelayed(() -> {
-                    if (resumed && !showingSettings) readProcesses();
+                    if (resumed && !showingSettings && !showingHistory) readProcesses();
                 }, 800L);
             });
         });

@@ -40,7 +40,7 @@ Paste the clipboard into the ANDROID_KEYSTORE_BASE64 secret form and save it.
 
 ## 3. Confirm the source version
 
-Before building, open **Code > app > build.gradle** in the repository and confirm that `versionName` is `1.3.1` and `versionCode` is `5`. The updated source must be on `main`; there is no need to replace files through GitHub's website for this release.
+Before building, open **Code > app > build.gradle** in the repository and confirm that `versionName` is `1.4.0` and `versionCode` is `6`. The updated source must be on `main`; there is no need to replace files through GitHub's website for this release.
 
 ## 4. Run the release build
 
@@ -50,7 +50,7 @@ Before building, open **Code > app > build.gradle** in the repository and confir
 4. When the run completes with a green check, open it and download the BackgroundMonitor-release-apk artifact.
 5. Extract the downloaded artifact ZIP to get app-release.apk.
 
-You can also push a tag beginning with v (for example, `v1.3.1`) to run the release workflow.
+You can also push a tag beginning with v (for example, `v1.4.0`) to run the release workflow.
 
 ## 5. Install it
 
@@ -58,6 +58,8 @@ The release APK is signed with your key and can be installed directly. The debug
 
 On the phone, allow installation from the browser or file manager you use, then open app-release.apk. Launch Background Monitor and approve its root request in Magisk, KernelSU, or your root manager.
 
+For **Stop last app**, open **Settings > Quick actions & history > Grant Usage access** and enable Background Monitor in Android's Usage access screen. This access is optional and is only used to identify the previous app; it does not grant root access.
+
 ## Optional: publish a GitHub Release
 
-The workflow creates a downloadable Actions artifact. To publish it on the repository's Releases page, download and extract the artifact, choose **Releases > Draft a new release**, create a tag such as `v1.3.1`, attach `app-release.apk`, and publish the release.
+The workflow creates a downloadable Actions artifact. To publish it on the repository's Releases page, download and extract the artifact, choose **Releases > Draft a new release**, create a tag such as `v1.4.0`, attach `app-release.apk`, and publish the release.
